@@ -18,6 +18,16 @@
 extern "C" {
 #endif
 
+/* ABI version of this header. Bump on any signature or status-code change.
+ * Compare against dashbeam_ffi_version() at startup. */
+#define DASHBEAM_ABI_VERSION 1
+
+/* Status codes returned by the int32_t entry points. */
+#define DASHBEAM_OK                 0
+#define DASHBEAM_ERR_INVALID_ARG   -1   /* NULL/empty/malformed argument */
+#define DASHBEAM_ERR_UNKNOWN_HANDLE -2  /* never issued, or already stopped */
+#define DASHBEAM_ERR_INTERNAL      -3   /* panic caught at the boundary, shutdown error */
+
 /*
  * 进度/生命周期事件回调。
  *   event:   "share-ready" | "share-error" | "transfer-started" |
@@ -28,8 +38,12 @@ extern "C" {
  *            transfer-progress -> "bytes:total:speed*1000"（冒号分隔）
  *            transfer-completed -> {"durationMs","bytes","totalBytes"}
  *            active-connection-count / share-peer-connected -> 文本/JSON
- * 注意：回调发生在 tokio worker 线程上；event/payload 仅在回调期间有效，
- * 需要保留请自行复制；如需更新 UI 请 marshal 到 UI 线程。
+ *
+ * 线程：回调发生在 tokio worker 线程上，需要更新 UI 请自行 marshal。
+ * 生命周期：event/payload 仅在回调期间有效，需要保留请自行复制。
+ * 异常：本函数指针在 Rust 侧声明为 `extern "C-unwind"`，Rust panic 会被
+ *   捕获并记录，不会终止进程；但 C++ 异常不得穿过此回调（仍会导致进程终止）。
+ * 阻塞：可以在回调内调用 dashbeam_send_stop / dashbeam_send_stop_ex。
  */
 typedef void (*dashbeam_event_cb)(const char *event,
                                   const char *payload,
@@ -48,9 +62,17 @@ typedef void (*dashbeam_event_cb)(const char *event,
  *   "ipv4_addr": "0.0.0.0:0",
  *   "ipv6_addr": "[::]:0",
  *   "metadata": {"file_name":"...","item_count":1,"size":123,...}
+ *   "display_names": ["x.iso", null, ...],  // 与 paths 平行，可选
+ *   "strip_suffix": ".pdf",                 // 递归剥离文件后缀，可选
  * }
  *
- * 返回 >0 的句柄；返回 -1 时调用 dashbeam_last_error() 取错误。
+ * paths 必须是 UTF-8；path_count 上限 4096。
+ * 返回 >0 的句柄。句柄自返回起即可用于 stop，无需等待 share-ready。
+ * 返回负值（DASHBEAM_ERR_*）时调用 dashbeam_last_error() 取错误文本。
+ *
+ * 会话在后台异步上线：
+ *   - 成功：回调 "share-ready"
+ *   - 失败：回调 "share-error"（此时句柄已失效）
  */
 DASHBEAM_API int64_t dashbeam_send_start(const char *const *paths,
                                          size_t path_count,
@@ -58,13 +80,50 @@ DASHBEAM_API int64_t dashbeam_send_start(const char *const *paths,
                                          dashbeam_event_cb event_cb,
                                          void *user_data);
 
-/* 停止并释放分享会话。返回 0 成功，-1 句柄无效。 */
+/*
+ * 停止并释放分享会话。返回 DASHBEAM_OK 成功，DASHBEAM_ERR_UNKNOWN_HANDLE 句柄无效。
+ *
+ * 阻塞：最多约 2 秒（router shutdown 超时）。调用线程不是 tokio worker，
+ * 因此可以在事件回调里安全调用。
+ */
 DASHBEAM_API int32_t dashbeam_send_stop(int64_t handle);
 
-/* 已完成传输的对端数；句柄无效返回 -1。 */
+/*
+ * 停止并释放分享会话，并取出停止前最后一次的已完成对端数。
+ *
+ * out_completed_peers 可传 NULL（等价于 dashbeam_send_stop）。
+ * 非 NULL 时：
+ *   - 句柄有效：写入最终计数。读取与摘除在同一把锁内完成，
+ *     因此该值在返回后不会再增长，无竞态。
+ *   - 句柄无效：写入 -1。
+ *   - 会话仍在启动中：写入 0，并标记为已取消，就绪后立即清理。
+ *
+ * 返回 DASHBEAM_OK 成功，DASHBEAM_ERR_UNKNOWN_HANDLE 句柄无效。
+ * 阻塞语义同 dashbeam_send_stop。
+ */
+DASHBEAM_API int32_t dashbeam_send_stop_ex(int64_t handle, int64_t *out_completed_peers);
+
+/* 已完成传输的对端数；句柄无效返回 -1，会话启动中返回 0。 */
 DASHBEAM_API int64_t dashbeam_send_completed_peers(int64_t handle);
 
-/* 最近一次的 FFI 错误文本；无错误返回 NULL。指针内部持有，不要 free。 */
+/*
+ * 停止并释放所有会话。进程退出前调用。
+ * 返回被停止的会话数；失败返回负值（DASHBEAM_ERR_INTERNAL）。
+ *
+ * 不会销毁全局 tokio runtime —— 它是进程级单例，销毁后无法重建，
+ * 之后仍可继续调用 dashbeam_send_start。
+ */
+DASHBEAM_API int32_t dashbeam_shutdown(void);
+
+/* 本库的 ABI 版本号，应等于 DASHBEAM_ABI_VERSION。 */
+DASHBEAM_API int32_t dashbeam_ffi_version(void);
+
+/*
+ * 最近一次的 FFI 错误文本；无错误返回 NULL。
+ *
+ * 指针由调用线程持有，在本线程下一次调用任何 FFI 函数前有效。
+ * 不要 free，也不要跨线程使用。
+ */
 DASHBEAM_API const char *dashbeam_last_error(void);
 
 #ifdef __cplusplus

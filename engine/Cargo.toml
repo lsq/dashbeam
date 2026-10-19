@@ -62,8 +62,11 @@ data-encoding = "2.8.0"
 clipboard = ["dep:crossterm", "dep:windows-sys", "dep:libc"]
 default = ["clipboard"]
 
+# `unwind` (not `abort`) because `engine/ffi` is a C ABI boundary: every exported
+# function relies on `catch_unwind` to stop a panic from unwinding into C/C++
+# callers, and `panic = "abort"` would compile that guard away.
 [profile.release]
-panic = "abort"
+panic = "unwind"
 opt-level = "s"
 codegen-units = 1
 lto = true

@@ -7,7 +7,7 @@ on:
       # - dev
       - c_ffi
     tags:
-      - 'v*'
+      - 'v**'
   pull_request:
     branches:
       - main
