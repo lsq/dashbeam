@@ -3,7 +3,8 @@ name: E2E Tests
 on:
   push:
     branches:
-      - main
+      # - main
+      - c_ffi
   pull_request:
     branches:
       - main
@@ -21,8 +22,8 @@ jobs:
         with:
           workspaces: './engine -> target'
       # The root manifest only covers the `engine` package.
-      - name: Run protocol and native unit tests
-        run: cargo test --manifest-path engine/Cargo.toml -p sendme-protocol -p sendme-native
+      - name: Run protocol, native and ffi unit tests
+        run: cargo test --manifest-path engine/Cargo.toml -p sendme-protocol -p sendme-native -p dashbeam-ffi
         timeout-minutes: 10
       - name: Run engine E2E tests
         run: cargo test --manifest-path engine/Cargo.toml -- --test-threads=1

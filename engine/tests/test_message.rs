@@ -1,7 +1,7 @@
 mod common;
 
 use common::{MockEventEmitter, TestFixture};
-use engine::{download, start_share, start_share_items, ReceiveOptions, SendOptions};
+use engine::{download, start_share, start_share_items, ReceiveOptions, SendOptions, ShareItem};
 
 /// Files in `dir`, ignoring the hidden staging store a receive may leave
 /// behind for a moment.
@@ -116,7 +116,13 @@ async fn e2e_message_flag_with_several_files_saves_them() {
     let b = fixture.create_file("b.txt", b"bbb");
     let recv_dir = fixture.output_dir();
 
-    let share = start_share_items(vec![a, b], SendOptions::default(), &None, None)
+    // start_share_items 取 Vec<ShareItem>（ef9227e 改的签名），不是 Vec<PathBuf>。
+    let share = start_share_items(
+        vec![ShareItem::plain(a), ShareItem::plain(b)],
+        SendOptions::default(),
+        &None,
+        None,
+    )
         .await
         .expect("start_share_items should succeed");
 
