@@ -153,6 +153,21 @@ fn emit_active_connection_count(app_handle: &AppHandle, count: usize) {
     }
 }
 
+/// Broadcast how many peers have pulled the whole payload so far.
+///
+/// The count only lives in an atomic shared with the progress task, and the
+/// C side has no other way to learn it mid-transfer (it used to poll the FFI
+/// every 500ms). Pushing it on each completion keeps the UI live without a
+/// timer.
+fn emit_completed_peers(app_handle: &AppHandle, n: usize) {
+    if let Some(handle) = app_handle {
+        let payload = n.to_string();
+        if let Err(e) = handle.emit_event_with_payload("completed-peer", &payload) {
+            tracing::warn!("Failed to emit completed peer event: {}", e);
+        }
+    }
+}
+
 /// Shared send orchestration after blobs are imported into the store.
 pub struct ShareSessionOutcome<S> {
     pub ticket: String,
@@ -513,6 +528,7 @@ async fn show_provide_progress_with_logging(
                                             }
 
                                             let completed = completed_requests_task.fetch_add(1, Ordering::SeqCst) + 1;
+                                            emit_completed_peers(&app_handle_task, completed);
                                             let active = active_requests_task.load(Ordering::SeqCst);
 
                                             // Size-probe requests are ignored above. A completed payload
@@ -579,6 +595,7 @@ async fn show_provide_progress_with_logging(
                                             request_completed = true;
 
                                             let completed = completed_requests_task.fetch_add(1, Ordering::SeqCst) + 1;
+                                            emit_completed_peers(&app_handle_task, completed);
                                             let active = active_requests_task.load(Ordering::SeqCst);
 
                                             if completed >= active {
@@ -610,6 +627,7 @@ async fn show_provide_progress_with_logging(
                                 }
 
                                 let completed = completed_requests_task.fetch_add(1, Ordering::SeqCst) + 1;
+                                emit_completed_peers(&app_handle_task, completed);
                                 let active = active_requests_task.load(Ordering::SeqCst);
 
                                 let min_required = 1;
