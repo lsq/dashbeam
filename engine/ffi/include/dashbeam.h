@@ -20,7 +20,7 @@ extern "C" {
 
 /* ABI version of this header. Bump on any signature or status-code change.
  * Compare against dashbeam_ffi_version() at startup. */
-#define DASHBEAM_ABI_VERSION 1
+#define DASHBEAM_ABI_VERSION 2
 
 /* Status codes returned by the int32_t entry points. */
 #define DASHBEAM_OK                 0
@@ -117,6 +117,33 @@ DASHBEAM_API int32_t dashbeam_shutdown(void);
 
 /* 本库的 ABI 版本号，应等于 DASHBEAM_ABI_VERSION。 */
 DASHBEAM_API int32_t dashbeam_ffi_version(void);
+
+/*
+ * 把 ticket 的接收链接渲染成二维码，写入调用方提供的 32 位 BGRA 像素缓冲，
+ * 可直接交给 Win32 StretchDIBits。
+ *
+ * ticket:   share-ready 事件 payload 里的 ticket。
+ * base_url: 接收页地址；传 NULL 使用默认页
+ *           (https://app.dashbeam.net/receive)。编码的是完整链接
+ *           "<base>?ticket=<ticket>"，与桌面版扫码行为一致。
+ * min_module_px: 单个二维码模块的像素边长，必须 >= 1。
+ *           图像边长 = (模块数 + 8) * min_module_px，含 4 模块静区。
+ * out:      调用方分配的缓冲，至少 *out_width * *out_height 个 uint32_t。
+ *           库不分配内存，因此调用方无需 free，也不存在跨 ABI 的所有权问题。
+ * out_width/out_height: 入参为缓冲尺寸；成功返回时写入实际写入的边长
+ *           （取两者较小值，图像为正方形）。
+ *
+ * 像素格式：0xAARRGGBB，背景与静区为不透明白，暗模块为不透明黑。
+ *
+ * 返回 DASHBEAM_OK；DASHBEAM_ERR_INVALID_ARG（参数非法、缓冲过小、
+ * 或 ticket 过长无法编码）；DASHBEAM_ERR_INTERNAL。
+ */
+DASHBEAM_API int32_t dashbeam_ticket_qr_bgra(const char *ticket,
+                                             const char *base_url,
+                                             uint32_t min_module_px,
+                                             uint32_t *out,
+                                             uint32_t *out_width,
+                                             uint32_t *out_height);
 
 /*
  * 最近一次的 FFI 错误文本；无错误返回 NULL。

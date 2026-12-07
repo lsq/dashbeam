@@ -41,11 +41,19 @@ pub const DASHBEAM_ERR_UNKNOWN_HANDLE: c_int = -2;
 pub const DASHBEAM_ERR_INTERNAL: c_int = -3;
 
 /// ABI version of this header. Bumped whenever a signature or status code changes.
-pub const DASHBEAM_ABI_VERSION: c_int = 1;
+pub const DASHBEAM_ABI_VERSION: c_int = 2;
 
 /// Upper bound on `path_count`. Guards `Vec::with_capacity` against a caller
 /// passing a garbage length, which would otherwise abort on allocation.
 const MAX_PATHS: usize = 4096;
+
+/// Default receive page a scanned QR code opens. Mirrors
+/// `frontend/src/lib/receive-link.ts` (`buildReceiveLink`).
+const DEFAULT_RECEIVE_BASE_URL: &str = "https://app.dashbeam.net/receive";
+
+/// Bounds on the pixel size of a rendered QR code.
+const QR_MIN_SIZE: u32 = 64;
+const QR_MAX_SIZE: u32 = 4096;
 
 // ---------------------------------------------------------------------------
 // Globals
@@ -601,6 +609,188 @@ pub extern "C" fn dashbeam_ffi_version() -> c_int {
     DASHBEAM_ABI_VERSION
 }
 
+// ---------------------------------------------------------------------------
+// QR code
+// ---------------------------------------------------------------------------
+
+/// The receive link a scanned QR code opens: `<base>?ticket=<ticket>`.
+///
+/// `base_url` may be NULL for the default page. Kept separate from the
+/// renderer so callers can log or display the encoded URL without generating
+/// a bitmap.
+fn build_receive_link(ticket: &str, base_url: Option<&str>) -> String {
+    let base = base_url.unwrap_or(DEFAULT_RECEIVE_BASE_URL);
+    let base = base.trim_end_matches('/');
+    // A ticket is base32/hex plus separators: none of it needs escaping, but
+    // percent-encode defensively so a malformed ticket cannot inject a query.
+    let mut link = String::with_capacity(base.len() + ticket.len() + 8);
+    link.push_str(base);
+    link.push_str("?ticket=");
+    for byte in ticket.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                link.push(byte as char)
+            }
+            _ => link.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    link
+}
+
+/// Renders `text` as a QR code into `out` as 32-bit BGRA pixels.
+///
+/// `out` must hold at least `*out_width * *out_height` `u32`s. On entry
+/// `*out_width`/`*out_height` describe the buffer; on return they hold the
+/// actual size written. Both are honoured exactly, so the caller controls the
+/// module size via `min_module_px`.
+///
+/// Returns `DASHBEAM_OK`, or `DASHBEAM_ERR_INVALID_ARG` when the buffer is too
+/// small, the size is out of range, or the text will not fit in a QR code.
+fn render_qr_bgra(text: &str, min_module_px: u32, out: &mut [u32], w: u32, h: u32) -> c_int {
+    use qrcode::{EcLevel, QrCode};
+
+    if min_module_px == 0 {
+        set_last_error("min_module_px must be at least 1");
+        return DASHBEAM_ERR_INVALID_ARG;
+    }
+    let code = match QrCode::with_error_correction_level(text.as_bytes(), EcLevel::M) {
+        Ok(code) => code,
+        Err(e) => {
+            set_last_error(&format!("text does not fit in a QR code: {e}"));
+            return DASHBEAM_ERR_INVALID_ARG;
+        }
+    };
+
+    // A QR code needs a 4-module quiet zone on every side or scanners fail.
+    const QUIET_MODULES: u32 = 4;
+    let code_modules = code.width() as u32;
+    let total_modules = code_modules + 2 * QUIET_MODULES;
+    let needed = total_modules.saturating_mul(min_module_px);
+    if needed > w || needed > h || needed == 0 {
+        set_last_error(&format!(
+            "buffer {w}x{h} too small: need {needed}x{needed} for {total_modules} modules at {min_module_px}px"
+        ));
+        return DASHBEAM_ERR_INVALID_ARG;
+    }
+
+    // Centre the whole block (quiet zone included) in the buffer.
+    let margin = ((w.min(h) - needed) / 2) as usize;
+    // First module starts after the quiet zone.
+    let origin = margin + (QUIET_MODULES * min_module_px) as usize;
+
+    // White everywhere: background and quiet zone.
+    for px in out.iter_mut() {
+        *px = 0xFFFF_FFFF;
+    }
+    let row_stride = w as usize;
+    let module_px = min_module_px as usize;
+    for y in 0..code_modules as usize {
+        for dy in 0..module_px {
+            let py = origin + y * module_px + dy;
+            let row = &mut out[py * row_stride..py * row_stride + row_stride];
+            for x in 0..code_modules as usize {
+                if code[(x, y)] != qrcode::Color::Dark {
+                    continue;
+                }
+                let px = origin + x * module_px;
+                row[px..px + module_px].fill(0xFF00_0000);
+            }
+        }
+    }
+    DASHBEAM_OK
+}
+
+/// Renders the receive link for `ticket` as a QR code into a caller-owned
+/// buffer of 32-bit BGRA pixels, ready for Win32 `StretchDIBits`.
+///
+/// `ticket` is the value from the `share-ready` event payload. `base_url` may
+/// be NULL to use the default receive page.
+///
+/// `min_module_px` is the size in pixels of one QR module (>= 1); the rendered
+/// image is `(modules + 8) * min_module_px` square, quiet zone included.
+///
+/// On entry `*out_width` / `*out_height` are the buffer dimensions; on a
+/// successful return they hold the actual size written. `out` must therefore
+/// have room for `*out_width * *out_height` `uint32_t`.
+///
+/// The library never allocates the buffer, so there is nothing for the caller
+/// to free and no ownership to get wrong across the ABI.
+///
+/// Returns `DASHBEAM_OK`, `DASHBEAM_ERR_INVALID_ARG` (bad arguments, buffer
+/// too small, or ticket too long for a QR code), or `DASHBEAM_ERR_INTERNAL`.
+#[no_mangle]
+pub extern "C" fn dashbeam_ticket_qr_bgra(
+    ticket: *const c_char,
+    base_url: *const c_char,
+    min_module_px: u32,
+    out: *mut u32,
+    out_width: *mut u32,
+    out_height: *mut u32,
+) -> c_int {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> c_int {
+        if ticket.is_null() || out.is_null() || out_width.is_null() || out_height.is_null() {
+            set_last_error("ticket, out, out_width and out_height must not be NULL");
+            return DASHBEAM_ERR_INVALID_ARG;
+        }
+        let (w, h) = unsafe { (*out_width, *out_height) };
+        if w < QR_MIN_SIZE || h < QR_MIN_SIZE || w > QR_MAX_SIZE || h > QR_MAX_SIZE {
+            set_last_error(&format!(
+                "buffer size {w}x{h} outside {QR_MIN_SIZE}..{QR_MAX_SIZE}"
+            ));
+            return DASHBEAM_ERR_INVALID_ARG;
+        }
+
+        let ticket = match unsafe { CStr::from_ptr(ticket) }.to_str() {
+            Ok(t) if !t.is_empty() => t,
+            Ok(_) => {
+                set_last_error("ticket is empty");
+                return DASHBEAM_ERR_INVALID_ARG;
+            }
+            Err(e) => {
+                set_last_error(&format!("ticket is not utf-8: {e}"));
+                return DASHBEAM_ERR_INVALID_ARG;
+            }
+        };
+        let base = if base_url.is_null() {
+            None
+        } else {
+            match unsafe { CStr::from_ptr(base_url) }.to_str() {
+                Ok(b) if !b.is_empty() => Some(b),
+                Ok(_) => {
+                    set_last_error("base_url is empty; pass NULL for the default");
+                    return DASHBEAM_ERR_INVALID_ARG;
+                }
+                Err(e) => {
+                    set_last_error(&format!("base_url is not utf-8: {e}"));
+                    return DASHBEAM_ERR_INVALID_ARG;
+                }
+            }
+        };
+
+        let link = build_receive_link(ticket, base);
+        // SAFETY: `w`/`h` were range-checked above, so the product cannot
+        // overflow on a 64-bit target and stays far below `isize::MAX`.
+        let len = (w as usize) * (h as usize);
+        let buffer = unsafe { std::slice::from_raw_parts_mut(out, len) };
+
+        let rc = render_qr_bgra(&link, min_module_px, buffer, w, h);
+        if rc == DASHBEAM_OK {
+            // Report the square that actually holds the code.
+            unsafe { *out_width = w.min(h) };
+            unsafe { *out_height = w.min(h) };
+        }
+        rc
+    }));
+
+    match outcome {
+        Ok(code) => code,
+        Err(_) => {
+            set_last_error("panic in dashbeam_ticket_qr_bgra");
+            DASHBEAM_ERR_INTERNAL
+        }
+    }
+}
+
 /// 最近一次的 FFI 错误文本；无错误返回 NULL。
 ///
 /// 指针由调用线程持有，在本线程下一次调用任何 FFI 函数前有效；
@@ -827,5 +1017,178 @@ mod tests {
     #[test]
     fn abi_version_is_stable() {
         assert_eq!(dashbeam_ffi_version(), DASHBEAM_ABI_VERSION);
+    }
+
+    // ---- QR -------------------------------------------------------------
+
+    #[test]
+    fn receive_link_matches_the_frontend_shape() {
+        assert_eq!(
+            build_receive_link("blobabc", None),
+            "https://app.dashbeam.net/receive?ticket=blobabc"
+        );
+        // A trailing slash must not double up.
+        assert_eq!(
+            build_receive_link("t", Some("https://example.com/r/")),
+            "https://example.com/r?ticket=t"
+        );
+        // Anything that could inject a query is percent-encoded.
+        assert_eq!(
+            build_receive_link("a&b=c d", None),
+            "https://app.dashbeam.net/receive?ticket=a%26b%3Dc%20d"
+        );
+    }
+
+    /// Renders through the exported function and returns the pixels plus size.
+    fn render_via_ffi(ticket: &str, module_px: u32) -> (Vec<u32>, u32) {
+        let t = CString::new(ticket).unwrap();
+        let mut w = 1024u32;
+        let mut h = 1024u32;
+        let mut buf = vec![0u32; (w * h) as usize];
+        let rc = dashbeam_ticket_qr_bgra(
+            t.as_ptr(),
+            std::ptr::null(),
+            module_px,
+            buf.as_mut_ptr(),
+            &mut w,
+            &mut h,
+        );
+        assert_eq!(rc, DASHBEAM_OK, "render should succeed");
+        buf.truncate((w * h) as usize);
+        (buf, w)
+    }
+
+    #[test]
+    fn rendered_qr_matches_the_reference_encoding() {
+        // The point of the whole feature: a scan must reach the receive page.
+        let ticket = "blobacabcde".to_string() + &"a".repeat(200);
+        let module_px = 4usize;
+        let (buf, size) = render_via_ffi(&ticket, module_px as u32);
+
+        let link = build_receive_link(&ticket, None);
+        let reference =
+            qrcode::QrCode::with_error_correction_level(link.as_bytes(), qrcode::EcLevel::M)
+                .expect("link fits");
+        let modules = reference.width();
+
+        // The code is centred: margin + 4-module quiet zone before module 0.
+        let total = modules + 8;
+        let needed = total * module_px;
+        assert!(needed <= size as usize, "code plus quiet zone fits");
+        let margin = (size as usize - needed) / 2;
+        let origin = margin + 4 * module_px;
+
+        // Every module must land where the encoder says it should.
+        for y in 0..modules {
+            for x in 0..modules {
+                let px = buf[(origin + y * module_px) * size as usize + origin + x * module_px];
+                let dark = px == 0xFF00_0000;
+                assert_eq!(
+                    dark,
+                    reference[(x, y)] == qrcode::Color::Dark,
+                    "module ({x},{y}) matches the reference encoding"
+                );
+            }
+        }
+        // Quiet zone and background must stay white, or scanners fail.
+        assert_eq!(buf[0], 0xFFFF_FFFF, "background is white");
+        assert_eq!(
+            buf[margin * size as usize + margin],
+            0xFFFF_FFFF,
+            "quiet zone is white"
+        );
+    }
+
+    #[test]
+    fn qr_rejects_bad_arguments() {
+        let t = CString::new("t").unwrap();
+        let mut w = 256u32;
+        let mut h = 256u32;
+        let mut buf = vec![0u32; 256 * 256];
+
+        assert_eq!(
+            dashbeam_ticket_qr_bgra(
+                std::ptr::null(),
+                std::ptr::null(),
+                4,
+                buf.as_mut_ptr(),
+                &mut w,
+                &mut h
+            ),
+            DASHBEAM_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            dashbeam_ticket_qr_bgra(
+                t.as_ptr(),
+                std::ptr::null(),
+                4,
+                std::ptr::null_mut(),
+                &mut w,
+                &mut h
+            ),
+            DASHBEAM_ERR_INVALID_ARG
+        );
+        // Zero module size would divide by zero in the renderer.
+        assert_eq!(
+            dashbeam_ticket_qr_bgra(
+                t.as_ptr(),
+                std::ptr::null(),
+                0,
+                buf.as_mut_ptr(),
+                &mut w,
+                &mut h
+            ),
+            DASHBEAM_ERR_INVALID_ARG
+        );
+        // Buffer too small for the requested module size.
+        let (mut sw, mut sh) = (64u32, 64u32);
+        let mut small = vec![0u32; 64 * 64];
+        assert_eq!(
+            dashbeam_ticket_qr_bgra(
+                t.as_ptr(),
+                std::ptr::null(),
+                8,
+                small.as_mut_ptr(),
+                &mut sw,
+                &mut sh
+            ),
+            DASHBEAM_ERR_INVALID_ARG
+        );
+        // Out-of-range buffer size.
+        let (mut bw, mut bh) = (8u32, 8u32);
+        let mut tiny = vec![0u32; 64];
+        assert_eq!(
+            dashbeam_ticket_qr_bgra(
+                t.as_ptr(),
+                std::ptr::null(),
+                4,
+                tiny.as_mut_ptr(),
+                &mut bw,
+                &mut bh
+            ),
+            DASHBEAM_ERR_INVALID_ARG
+        );
+        // Empty ticket is a caller bug, not a blank QR code.
+        let empty = CString::new("").unwrap();
+        let (mut ew, mut eh) = (256u32, 256u32);
+        assert_eq!(
+            dashbeam_ticket_qr_bgra(
+                empty.as_ptr(),
+                std::ptr::null(),
+                4,
+                buf.as_mut_ptr(),
+                &mut ew,
+                &mut eh
+            ),
+            DASHBEAM_ERR_INVALID_ARG
+        );
+    }
+
+    #[test]
+    fn qr_output_is_square_and_reports_its_size() {
+        let (buf, size) = render_via_ffi("blobabc", 3);
+        assert_eq!(buf.len(), (size * size) as usize);
+        // A QR code is square; the caller gets back the smaller dimension.
+        assert!(size >= 21 * 3, "at least a version-1 code plus quiet zone");
     }
 }
